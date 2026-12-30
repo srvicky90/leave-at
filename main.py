@@ -1,0 +1,286 @@
+import re
+from datetime import datetime
+from typing import Annotated
+from uuid import UUID, uuid4
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel, Field
+from psycopg.rows import dict_row
+
+from db import get_conn
+
+app = FastAPI()
+
+
+def get_user_id(
+    x_user_id: Annotated[str, Header(alias="X-User-Id")] = "local_user",
+) -> str:
+    return x_user_id
+
+
+class PlaceCreate(BaseModel):
+    label: str
+    lat: float
+    lng: float
+    radius_m: int = Field(default=200, gt=0)
+    category: str = "commute"
+
+
+class TripCreate(BaseModel):
+    trip_id: str
+    origin_place_id: UUID | None = None
+    dest_place_id: UUID | None = None
+    start_lat: float | None = None
+    start_lon: float | None = None
+    end_lat: float | None = None
+    end_lon: float | None = None
+    origin_label: str | None = None
+    dest_label: str | None = None
+    trip_kind: str = "general"
+    start_ts: datetime
+    end_ts: datetime
+    api_eta_sec: int | None = None
+    is_detour: bool = False
+    source: str = "geofence"
+
+
+class DetourUpdate(BaseModel):
+    is_detour: bool
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    with get_conn() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1")
+    return {"status": "ok"}
+
+
+@app.post("/v1/places")
+def create_place(
+    place: PlaceCreate,
+    user_id: Annotated[str, Depends(get_user_id)],
+) -> dict:
+    place_id = uuid4()
+    with get_conn() as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                INSERT INTO places (place_id, user_id, label, lat, lng, radius_m, category)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING place_id, user_id, label, lat, lng, radius_m, category
+                """,
+                (
+                    place_id,
+                    user_id,
+                    place.label,
+                    place.lat,
+                    place.lng,
+                    place.radius_m,
+                    place.category,
+                ),
+            )
+            return cursor.fetchone()
+
+
+@app.post("/v1/trips")
+def upsert_trip(
+    trip: TripCreate,
+    user_id: Annotated[str, Depends(get_user_id)],
+) -> dict:
+    if trip.start_ts.tzinfo is None or trip.start_ts.utcoffset() is None:
+        raise HTTPException(status_code=422, detail="start_ts must include a timezone")
+    if trip.end_ts.tzinfo is None or trip.end_ts.utcoffset() is None:
+        raise HTTPException(status_code=422, detail="end_ts must include a timezone")
+
+    duration_sec = int((trip.end_ts - trip.start_ts).total_seconds())
+    if duration_sec <= 0:
+        raise HTTPException(status_code=422, detail="end_ts must be after start_ts")
+
+    with get_conn() as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                INSERT INTO trips (
+                    trip_id, user_id, origin_place_id, dest_place_id, trip_kind,
+                    start_ts, end_ts, duration_sec, api_eta_sec, is_detour, source,
+                    start_lat, start_lon, end_lat, end_lon, origin_label, dest_label
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (trip_id) DO UPDATE SET
+                    origin_place_id = EXCLUDED.origin_place_id,
+                    dest_place_id = EXCLUDED.dest_place_id,
+                    trip_kind = EXCLUDED.trip_kind,
+                    start_ts = EXCLUDED.start_ts,
+                    end_ts = EXCLUDED.end_ts,
+                    duration_sec = EXCLUDED.duration_sec,
+                    api_eta_sec = EXCLUDED.api_eta_sec,
+                    is_detour = EXCLUDED.is_detour,
+                    source = EXCLUDED.source,
+                    start_lat = EXCLUDED.start_lat,
+                    start_lon = EXCLUDED.start_lon,
+                    end_lat = EXCLUDED.end_lat,
+                    end_lon = EXCLUDED.end_lon,
+                    origin_label = EXCLUDED.origin_label,
+                    dest_label = EXCLUDED.dest_label
+                WHERE trips.user_id = EXCLUDED.user_id
+                RETURNING trip_id, user_id, origin_place_id, dest_place_id,
+                          trip_kind, start_ts, end_ts, duration_sec, api_eta_sec,
+                          is_detour, source, start_lat, start_lon, end_lat, end_lon,
+                          origin_label, dest_label
+                """,
+                (
+                    trip.trip_id,
+                    user_id,
+                    trip.origin_place_id,
+                    trip.dest_place_id,
+                    trip.trip_kind,
+                    trip.start_ts,
+                    trip.end_ts,
+                    duration_sec,
+                    trip.api_eta_sec,
+                    trip.is_detour,
+                    trip.source,
+                    trip.start_lat,
+                    trip.start_lon,
+                    trip.end_lat,
+                    trip.end_lon,
+                    trip.origin_label,
+                    trip.dest_label,
+                ),
+            )
+            result = cursor.fetchone()
+            if result is None:
+                raise HTTPException(status_code=409, detail="trip_id belongs to another user")
+            return result
+
+
+@app.get("/v1/places/visited")
+def get_visited_places(
+    user_id: Annotated[str, Depends(get_user_id)],
+) -> list[dict]:
+    with get_conn() as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    COALESCE(
+                        dest_label,
+                        ROUND(end_lat::numeric, 3)::text || ',' ||
+                            ROUND(end_lon::numeric, 3)::text
+                    ) AS label,
+                    (ARRAY_AGG(end_lat ORDER BY end_ts DESC)
+                        FILTER (WHERE end_lat IS NOT NULL))[1] AS end_lat,
+                    (ARRAY_AGG(end_lon ORDER BY end_ts DESC)
+                        FILTER (WHERE end_lon IS NOT NULL))[1] AS end_lon,
+                    COUNT(*) AS visit_count,
+                    MAX(end_ts) AS last_visited_ts
+                FROM trips
+                WHERE user_id = %s
+                  AND (
+                      dest_label IS NOT NULL
+                      OR (end_lat IS NOT NULL AND end_lon IS NOT NULL)
+                  )
+                GROUP BY COALESCE(
+                    dest_label,
+                    ROUND(end_lat::numeric, 3)::text || ',' ||
+                        ROUND(end_lon::numeric, 3)::text
+                )
+                ORDER BY last_visited_ts DESC
+                """,
+                (user_id,),
+            )
+            return cursor.fetchall()
+
+
+@app.post("/v1/train")
+def train(
+    user_id: Annotated[str, Depends(get_user_id)],
+    min_samples: int = Query(default=5, ge=1),
+    all_users: bool = False,
+) -> dict:
+    from trainer import train_models
+
+    with get_conn() as conn:
+        summary = train_models(
+            conn,
+            user_id=None if all_users else user_id,
+            min_samples=min_samples,
+        )
+        conn.commit()
+        return summary
+
+
+@app.patch("/v1/trips/{trip_id}/detour")
+def set_trip_detour(
+    trip_id: str,
+    update: DetourUpdate,
+    user_id: Annotated[str, Depends(get_user_id)],
+) -> dict:
+    with get_conn() as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                UPDATE trips
+                SET is_detour = %s
+                WHERE trip_id = %s AND user_id = %s
+                RETURNING trip_id, is_detour
+                """,
+                (update.is_detour, trip_id, user_id),
+            )
+            result = cursor.fetchone()
+            if result is None:
+                raise HTTPException(status_code=404, detail="trip not found")
+            return result
+
+
+@app.get("/v1/recommendations")
+def get_recommendation(
+    origin_key: str,
+    dest_key: str,
+    target_arrival: Annotated[str, Query()],
+    base_eta_sec: Annotated[int, Query(ge=0)],
+    user_id: Annotated[str, Depends(get_user_id)],
+) -> dict:
+    if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", target_arrival) is None:
+        raise HTTPException(
+            status_code=422,
+            detail="target_arrival must use HH:MM in 24-hour time",
+        )
+
+    with get_conn() as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT intercept, p80_spread_sec, sample_count
+                FROM model_artifacts
+                WHERE user_id = %s AND origin_key = %s AND dest_key = %s
+                  AND is_active = true
+                ORDER BY trained_at DESC, id DESC
+                LIMIT 1
+                """,
+                (user_id, origin_key, dest_key),
+            )
+            artifact = cursor.fetchone()
+
+    residual_sec = float(artifact["intercept"]) if artifact else 0.0
+    predicted_eta_sec = max(0, round(base_eta_sec + residual_sec))
+    p80_spread_sec = float(artifact["p80_spread_sec"]) if artifact else 0.0
+    p80_eta_sec = max(0, round(predicted_eta_sec + p80_spread_sec))
+    arrival_minutes = int(target_arrival[:2]) * 60 + int(target_arrival[3:])
+    departure_minutes = (arrival_minutes - (p80_eta_sec + 59) // 60) % (24 * 60)
+    recommendation = {
+        "origin_key": origin_key,
+        "dest_key": dest_key,
+        "target_arrival": target_arrival,
+        "recommended_departure": (
+            f"{departure_minutes // 60:02d}:{departure_minutes % 60:02d}"
+        ),
+        "base_eta_sec": base_eta_sec,
+        "residual_sec": residual_sec,
+        "predicted_eta_sec": predicted_eta_sec,
+        "p80_eta_sec": p80_eta_sec,
+        "sample_count": artifact["sample_count"] if artifact else 0,
+        "source": "model" if artifact else "cold_start",
+    }
+    return recommendation
