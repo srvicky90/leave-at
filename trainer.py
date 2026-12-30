@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 
 
 FEATURE_SPEC = ("hour_sin", "hour_cos", "weekday_sin", "weekday_cos")
+MODE_VALUES = ("car", "bike", "cycle", "transit", "walk")
 
 
 def _route_component(
@@ -25,6 +26,13 @@ def _route_component(
     return None
 
 
+def _normalize_mode(raw_mode: Any) -> str:
+    if not raw_mode:
+        return "car"
+    cleaned = str(raw_mode).strip().lower()
+    return cleaned if cleaned in MODE_VALUES else "car"
+
+
 def train_models(
     conn: Connection[Any],
     user_id: str | None = None,
@@ -39,7 +47,7 @@ def train_models(
     query = """
         SELECT user_id, origin_place_id, dest_place_id, start_ts, end_ts,
                api_eta_sec, origin_label, dest_label, start_lat, start_lon,
-               end_lat, end_lon
+               end_lat, end_lon, mode
         FROM trips
         WHERE end_ts IS NOT NULL
           AND start_ts IS NOT NULL
@@ -56,7 +64,7 @@ def train_models(
         rows = cursor.fetchall()
 
     grouped: dict[
-        tuple[str, str, str],
+        tuple[str, str, str, str],
         list[tuple[tuple[float, float, float, float], float]],
     ] = {}
     skipped_routes = 0
@@ -75,6 +83,7 @@ def train_models(
             start_lon,
             end_lat,
             end_lon,
+            mode,
         ) = row
 
         origin_key = _route_component(
@@ -103,7 +112,12 @@ def train_models(
             sin(2 * pi * weekday / 7),
             cos(2 * pi * weekday / 7),
         )
-        route_key = (str(row_user_id), origin_key, dest_key)
+        route_key = (
+            str(row_user_id),
+            origin_key,
+            dest_key,
+            _normalize_mode(mode),
+        )
         grouped.setdefault(route_key, []).append((features, residual_sec))
 
     trained_routes = 0
@@ -140,13 +154,14 @@ def train_models(
                         float(np.percentile(errors, 80)) if errors.size else 0.0
                     )
 
-            artifact_user_id, origin_key, dest_key = route_key
+            artifact_user_id, origin_key, dest_key, mode = route_key
 
             cursor.execute(
                 """
                 SELECT COUNT(*)
                 FROM model_artifacts
                 WHERE user_id = %s AND origin_key = %s AND dest_key = %s
+                  AND mode = %s
                 """,
                 route_key,
             )
@@ -168,23 +183,24 @@ def train_models(
                 UPDATE model_artifacts
                 SET is_active = false
                 WHERE user_id = %s AND origin_key = %s AND dest_key = %s
-                  AND is_active IS TRUE
+                  AND mode = %s AND is_active IS TRUE
                 """,
                 route_key,
             )
             cursor.execute(
                 """
                 INSERT INTO model_artifacts (
-                    user_id, origin_key, dest_key, coef_json, intercept,
+                    user_id, origin_key, dest_key, mode, coef_json, intercept,
                     p80_spread_sec, sample_count, is_active, trained_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, true, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true, %s)
                 RETURNING id
                 """,
                 (
                     artifact_user_id,
                     origin_key,
                     dest_key,
+                    mode,
                     coef_json,
                     intercept,
                     p80_spread_sec,
@@ -198,6 +214,7 @@ def train_models(
                         "user_id": artifact_user_id,
                         "origin_key": origin_key,
                         "dest_key": dest_key,
+                        "mode": mode,
                     },
                     "version": version,
                     "sample_count": len(samples),

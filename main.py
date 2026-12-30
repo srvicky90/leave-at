@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from psycopg.rows import dict_row
 
 from db import get_conn
+from trainer import _normalize_mode
 
 app = FastAPI()
 
@@ -36,6 +37,7 @@ class TripCreate(BaseModel):
     end_lon: float | None = None
     origin_label: str | None = None
     dest_label: str | None = None
+    mode: str | None = None
     trip_kind: str = "general"
     start_ts: datetime
     end_ts: datetime
@@ -97,6 +99,8 @@ def upsert_trip(
     if duration_sec <= 0:
         raise HTTPException(status_code=422, detail="end_ts must be after start_ts")
 
+    mode = _normalize_mode(trip.mode)
+
     with get_conn() as conn:
         with conn.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
@@ -104,9 +108,11 @@ def upsert_trip(
                 INSERT INTO trips (
                     trip_id, user_id, origin_place_id, dest_place_id, trip_kind,
                     start_ts, end_ts, duration_sec, api_eta_sec, is_detour, source,
-                    start_lat, start_lon, end_lat, end_lon, origin_label, dest_label
+                    start_lat, start_lon, end_lat, end_lon, origin_label, dest_label, mode
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
                 ON CONFLICT (trip_id) DO UPDATE SET
                     origin_place_id = EXCLUDED.origin_place_id,
                     dest_place_id = EXCLUDED.dest_place_id,
@@ -122,12 +128,13 @@ def upsert_trip(
                     end_lat = EXCLUDED.end_lat,
                     end_lon = EXCLUDED.end_lon,
                     origin_label = EXCLUDED.origin_label,
-                    dest_label = EXCLUDED.dest_label
+                    dest_label = EXCLUDED.dest_label,
+                    mode = EXCLUDED.mode
                 WHERE trips.user_id = EXCLUDED.user_id
                 RETURNING trip_id, user_id, origin_place_id, dest_place_id,
                           trip_kind, start_ts, end_ts, duration_sec, api_eta_sec,
                           is_detour, source, start_lat, start_lon, end_lat, end_lon,
-                          origin_label, dest_label
+                          origin_label, dest_label, mode
                 """,
                 (
                     trip.trip_id,
@@ -147,6 +154,7 @@ def upsert_trip(
                     trip.end_lon,
                     trip.origin_label,
                     trip.dest_label,
+                    mode,
                 ),
             )
             result = cursor.fetchone()
@@ -241,6 +249,7 @@ def get_recommendation(
     target_arrival: Annotated[str, Query()],
     base_eta_sec: Annotated[int, Query(ge=0)],
     user_id: Annotated[str, Depends(get_user_id)],
+    mode: Annotated[str | None, Query()] = None,
 ) -> dict:
     if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", target_arrival) is None:
         raise HTTPException(
@@ -248,20 +257,44 @@ def get_recommendation(
             detail="target_arrival must use HH:MM in 24-hour time",
         )
 
+    normalized_mode = _normalize_mode(mode) if mode is not None else None
+    artifact = None
+    source = "cold_start"
+
     with get_conn() as conn:
         with conn.cursor(row_factory=dict_row) as cursor:
-            cursor.execute(
-                """
-                SELECT intercept, p80_spread_sec, sample_count
-                FROM model_artifacts
-                WHERE user_id = %s AND origin_key = %s AND dest_key = %s
-                  AND is_active = true
-                ORDER BY trained_at DESC, id DESC
-                LIMIT 1
-                """,
-                (user_id, origin_key, dest_key),
-            )
-            artifact = cursor.fetchone()
+            if normalized_mode is not None:
+                cursor.execute(
+                    """
+                    SELECT intercept, p80_spread_sec, sample_count, mode
+                    FROM model_artifacts
+                    WHERE user_id = %s AND origin_key = %s AND dest_key = %s
+                      AND mode = %s AND is_active = true
+                    ORDER BY trained_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (user_id, origin_key, dest_key, normalized_mode),
+                )
+                artifact = cursor.fetchone()
+                if artifact is not None:
+                    source = "model"
+
+            if artifact is None:
+                # Warm fallback to the latest active artifact on this route across modes
+                cursor.execute(
+                    """
+                    SELECT intercept, p80_spread_sec, sample_count, mode
+                    FROM model_artifacts
+                    WHERE user_id = %s AND origin_key = %s AND dest_key = %s
+                      AND is_active = true
+                    ORDER BY trained_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (user_id, origin_key, dest_key),
+                )
+                artifact = cursor.fetchone()
+                if artifact is not None:
+                    source = "model_fallback"
 
     residual_sec = float(artifact["intercept"]) if artifact else 0.0
     predicted_eta_sec = max(0, round(base_eta_sec + residual_sec))
@@ -272,6 +305,8 @@ def get_recommendation(
     recommendation = {
         "origin_key": origin_key,
         "dest_key": dest_key,
+        "mode": normalized_mode or (artifact["mode"] if artifact else "car"),
+        "matched_mode": artifact["mode"] if artifact else None,
         "target_arrival": target_arrival,
         "recommended_departure": (
             f"{departure_minutes // 60:02d}:{departure_minutes % 60:02d}"
@@ -281,6 +316,6 @@ def get_recommendation(
         "predicted_eta_sec": predicted_eta_sec,
         "p80_eta_sec": p80_eta_sec,
         "sample_count": artifact["sample_count"] if artifact else 0,
-        "source": "model" if artifact else "cold_start",
+        "source": source,
     }
     return recommendation

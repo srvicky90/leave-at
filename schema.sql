@@ -19,7 +19,14 @@ CREATE TABLE trips (
     duration_sec INT NOT NULL,
     api_eta_sec INT NULL,
     is_detour BOOLEAN NOT NULL DEFAULT false,
-    source TEXT NOT NULL DEFAULT 'geofence'
+    source TEXT NOT NULL DEFAULT 'geofence',
+    start_lat DOUBLE PRECISION NULL,
+    start_lon DOUBLE PRECISION NULL,
+    end_lat DOUBLE PRECISION NULL,
+    end_lon DOUBLE PRECISION NULL,
+    origin_label TEXT NULL,
+    dest_label TEXT NULL,
+    mode TEXT NOT NULL DEFAULT 'car'
 );
 
 CREATE TABLE model_artifacts (
@@ -27,6 +34,7 @@ CREATE TABLE model_artifacts (
     user_id TEXT NOT NULL,
     origin_key TEXT NOT NULL,
     dest_key TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'car',
     coef_json JSONB NOT NULL,
     intercept DOUBLE PRECISION NOT NULL,
     p80_spread_sec DOUBLE PRECISION NOT NULL,
