@@ -530,8 +530,8 @@ def get_recommendation(
     origin_key: str,
     dest_key: str,
     target_arrival: Annotated[str, Query()],
-    base_eta_sec: Annotated[int, Query(ge=0)],
     user_id: Annotated[str, Depends(get_user_id)],
+    base_eta_sec: Annotated[int | None, Query(ge=0)] = None,
     mode: Annotated[str | None, Query()] = None,
 ) -> dict:
     if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", target_arrival) is None:
@@ -543,6 +543,7 @@ def get_recommendation(
     normalized_mode = _normalize_mode(mode) if mode is not None else None
     artifact = None
     source = "cold_start"
+    baseline_sample_count = 0
 
     with get_conn() as conn:
         with conn.cursor(row_factory=dict_row) as cursor:
@@ -579,6 +580,58 @@ def get_recommendation(
                 if artifact is not None:
                     source = "model_fallback"
 
+            baseline_source = "request"
+            if base_eta_sec is None:
+                baseline_source = "trip_median"
+                baseline_mode = normalized_mode or (
+                    artifact["mode"] if artifact else "car"
+                )
+                cursor.execute(
+                    """
+                    SELECT
+                        percentile_cont(0.5) WITHIN GROUP (
+                            ORDER BY api_eta_sec
+                        ) AS base_eta_sec,
+                        COUNT(*) AS sample_count
+                    FROM trips
+                    WHERE user_id = %s
+                      AND COALESCE(
+                            origin_place_id::text,
+                            NULLIF(BTRIM(origin_label), ''),
+                            CASE
+                                WHEN start_lat IS NOT NULL AND start_lon IS NOT NULL
+                                THEN ROUND(start_lat::numeric, 3)::text || ',' ||
+                                     ROUND(start_lon::numeric, 3)::text
+                            END
+                          ) = %s
+                      AND COALESCE(
+                            dest_place_id::text,
+                            NULLIF(BTRIM(dest_label), ''),
+                            CASE
+                                WHEN end_lat IS NOT NULL AND end_lon IS NOT NULL
+                                THEN ROUND(end_lat::numeric, 3)::text || ',' ||
+                                     ROUND(end_lon::numeric, 3)::text
+                            END
+                          ) = %s
+                      AND mode = %s
+                      AND end_ts IS NOT NULL
+                      AND api_eta_sec > 0
+                      AND is_detour IS NOT TRUE
+                    """,
+                    (user_id, origin_key, dest_key, baseline_mode),
+                )
+                baseline = cursor.fetchone()
+                baseline_sample_count = baseline["sample_count"]
+                if baseline["base_eta_sec"] is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "No stored ETA is available for this route and mode; "
+                            "provide base_eta_sec"
+                        ),
+                    )
+                base_eta_sec = round(float(baseline["base_eta_sec"]))
+
     residual_sec = float(artifact["intercept"]) if artifact else 0.0
     predicted_eta_sec = max(0, round(base_eta_sec + residual_sec))
     p80_spread_sec = float(artifact["p80_spread_sec"]) if artifact else 0.0
@@ -598,6 +651,8 @@ def get_recommendation(
         "residual_sec": residual_sec,
         "predicted_eta_sec": predicted_eta_sec,
         "p80_eta_sec": p80_eta_sec,
+        "base_eta_source": baseline_source,
+        "baseline_sample_count": baseline_sample_count,
         "sample_count": artifact["sample_count"] if artifact else 0,
         "source": source,
     }
