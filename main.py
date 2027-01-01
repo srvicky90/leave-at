@@ -542,7 +542,7 @@ def get_recommendation(
 
     normalized_mode = _normalize_mode(mode) if mode is not None else None
     artifact = None
-    source = "cold_start"
+    source = "model"
     baseline_sample_count = 0
 
     with get_conn() as conn:
@@ -579,6 +579,23 @@ def get_recommendation(
                 artifact = cursor.fetchone()
                 if artifact is not None:
                     source = "model_fallback"
+
+            if artifact is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Insufficient trip history: no active route model is "
+                        "available; at least 5 eligible trips are required"
+                    ),
+                )
+            if artifact["sample_count"] < 5:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Insufficient trip history: the route model has "
+                        f"{artifact['sample_count']} trips; at least 5 are required"
+                    ),
+                )
 
             baseline_source = "request"
             if base_eta_sec is None:
@@ -632,17 +649,17 @@ def get_recommendation(
                     )
                 base_eta_sec = round(float(baseline["base_eta_sec"]))
 
-    residual_sec = float(artifact["intercept"]) if artifact else 0.0
+    residual_sec = float(artifact["intercept"])
     predicted_eta_sec = max(0, round(base_eta_sec + residual_sec))
-    p80_spread_sec = float(artifact["p80_spread_sec"]) if artifact else 0.0
+    p80_spread_sec = float(artifact["p80_spread_sec"])
     p80_eta_sec = max(0, round(predicted_eta_sec + p80_spread_sec))
     arrival_minutes = int(target_arrival[:2]) * 60 + int(target_arrival[3:])
     departure_minutes = (arrival_minutes - (p80_eta_sec + 59) // 60) % (24 * 60)
     recommendation = {
         "origin_key": origin_key,
         "dest_key": dest_key,
-        "mode": normalized_mode or (artifact["mode"] if artifact else "car"),
-        "matched_mode": artifact["mode"] if artifact else None,
+        "mode": normalized_mode or artifact["mode"],
+        "matched_mode": artifact["mode"],
         "target_arrival": target_arrival,
         "recommended_departure": (
             f"{departure_minutes // 60:02d}:{departure_minutes % 60:02d}"
@@ -653,7 +670,7 @@ def get_recommendation(
         "p80_eta_sec": p80_eta_sec,
         "base_eta_source": baseline_source,
         "baseline_sample_count": baseline_sample_count,
-        "sample_count": artifact["sample_count"] if artifact else 0,
+        "sample_count": artifact["sample_count"],
         "source": source,
     }
     return recommendation
