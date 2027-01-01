@@ -114,6 +114,24 @@ class TripCreate(BaseModel):
     source: str = "geofence"
 
 
+class TripUpdate(BaseModel):
+    origin_place_id: UUID | None = None
+    dest_place_id: UUID | None = None
+    start_lat: float | None = None
+    start_lon: float | None = None
+    end_lat: float | None = None
+    end_lon: float | None = None
+    origin_label: str | None = None
+    dest_label: str | None = None
+    mode: str | None = None
+    trip_kind: str | None = None
+    start_ts: datetime | None = None
+    end_ts: datetime | None = None
+    api_eta_sec: int | None = None
+    is_detour: bool | None = None
+    source: str | None = None
+
+
 class DetourUpdate(BaseModel):
     is_detour: bool
 
@@ -274,6 +292,93 @@ def list_trips(
                 (user_id, limit, offset),
             )
             return cursor.fetchall()
+
+
+@app.patch("/v1/trips/{trip_id}")
+def update_trip(
+    trip_id: str,
+    update: TripUpdate,
+    user_id: Annotated[str, Depends(get_user_id)],
+) -> dict:
+    updates = update.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=422, detail="at least one field is required")
+
+    for field in ("trip_kind", "start_ts", "end_ts", "is_detour", "source"):
+        if field in updates and updates[field] is None:
+            raise HTTPException(status_code=422, detail=f"{field} cannot be null")
+
+    if "mode" in updates:
+        updates["mode"] = _normalize_mode(updates["mode"])
+
+    with get_conn() as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT start_ts, end_ts
+                FROM trips
+                WHERE trip_id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (trip_id, user_id),
+            )
+            existing = cursor.fetchone()
+            if existing is None:
+                raise HTTPException(status_code=404, detail="trip not found")
+
+            start_ts = updates.get("start_ts", existing["start_ts"])
+            end_ts = updates.get("end_ts", existing["end_ts"])
+            if start_ts.tzinfo is None or start_ts.utcoffset() is None:
+                raise HTTPException(
+                    status_code=422, detail="start_ts must include a timezone"
+                )
+            if end_ts.tzinfo is None or end_ts.utcoffset() is None:
+                raise HTTPException(
+                    status_code=422, detail="end_ts must include a timezone"
+                )
+            duration_sec = int((end_ts - start_ts).total_seconds())
+            if duration_sec <= 0:
+                raise HTTPException(
+                    status_code=422, detail="end_ts must be after start_ts"
+                )
+            updates["duration_sec"] = duration_sec
+
+            assignments = ", ".join(f"{field} = %s" for field in updates)
+            values = (*updates.values(), trip_id, user_id)
+            cursor.execute(
+                f"""
+                UPDATE trips
+                SET {assignments}
+                WHERE trip_id = %s AND user_id = %s
+                RETURNING trip_id, user_id, origin_place_id, dest_place_id,
+                          trip_kind, start_ts, end_ts, duration_sec, api_eta_sec,
+                          is_detour, source, start_lat, start_lon, end_lat, end_lon,
+                          origin_label, dest_label, mode
+                """,
+                values,
+            )
+            return cursor.fetchone()
+
+
+@app.delete("/v1/trips/{trip_id}")
+def delete_trip(
+    trip_id: str,
+    user_id: Annotated[str, Depends(get_user_id)],
+) -> dict[str, str | bool]:
+    with get_conn() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                DELETE FROM trips
+                WHERE trip_id = %s AND user_id = %s
+                RETURNING trip_id
+                """,
+                (trip_id, user_id),
+            )
+            result = cursor.fetchone()
+            if result is None:
+                raise HTTPException(status_code=404, detail="trip not found")
+            return {"trip_id": result[0], "deleted": True}
 
 
 @app.get("/v1/places/visited")
