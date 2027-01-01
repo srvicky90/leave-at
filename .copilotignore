@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+.venv/
+__pycache__/
+package-lock.json
+**/package-lock.json
+assets/
+**/assets/
+.env
+.env.*
+.neon
