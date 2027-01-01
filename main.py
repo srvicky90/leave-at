@@ -15,7 +15,7 @@ from jwt import PyJWKClient
 from jwt.exceptions import PyJWKClientConnectionError, PyJWTError
 
 from db import get_conn
-from trainer import _normalize_mode
+from trainer import _normalize_mode, _route_component
 
 app = FastAPI()
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -364,9 +364,37 @@ def update_trip(
 def delete_trip(
     trip_id: str,
     user_id: Annotated[str, Depends(get_user_id)],
-) -> dict[str, str | bool]:
+) -> dict:
     with get_conn() as conn:
-        with conn.cursor() as cursor:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT origin_place_id, dest_place_id, origin_label, dest_label,
+                       start_lat, start_lon, end_lat, end_lon, mode
+                FROM trips
+                WHERE trip_id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (trip_id, user_id),
+            )
+            trip = cursor.fetchone()
+            if trip is None:
+                raise HTTPException(status_code=404, detail="trip not found")
+
+            origin_key = _route_component(
+                trip["origin_place_id"],
+                trip["origin_label"],
+                trip["start_lat"],
+                trip["start_lon"],
+            )
+            dest_key = _route_component(
+                trip["dest_place_id"],
+                trip["dest_label"],
+                trip["end_lat"],
+                trip["end_lon"],
+            )
+            mode = _normalize_mode(trip["mode"])
+
             cursor.execute(
                 """
                 DELETE FROM trips
@@ -375,10 +403,35 @@ def delete_trip(
                 """,
                 (trip_id, user_id),
             )
-            result = cursor.fetchone()
-            if result is None:
-                raise HTTPException(status_code=404, detail="trip not found")
-            return {"trip_id": result[0], "deleted": True}
+            deleted_trip_id = cursor.fetchone()["trip_id"]
+
+        from trainer import train_models
+
+        training = train_models(conn, user_id=user_id, min_samples=5)
+        route_retrained = any(
+            artifact["route_key"]["origin_key"] == origin_key
+            and artifact["route_key"]["dest_key"] == dest_key
+            and artifact["route_key"]["mode"] == mode
+            for artifact in training["artifacts"]
+        )
+        if origin_key is not None and dest_key is not None and not route_retrained:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE model_artifacts
+                    SET is_active = false
+                    WHERE user_id = %s AND origin_key = %s AND dest_key = %s
+                      AND mode = %s AND is_active IS TRUE
+                    """,
+                    (user_id, origin_key, dest_key, mode),
+                )
+
+        return {
+            "trip_id": deleted_trip_id,
+            "deleted": True,
+            "training": training,
+            "route_retrained": route_retrained,
+        }
 
 
 @app.get("/v1/places/visited")
