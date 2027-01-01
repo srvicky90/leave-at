@@ -1,22 +1,90 @@
+import os
 import re
 from datetime import datetime
+from functools import lru_cache
 from typing import Annotated
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+import jwt
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from psycopg.rows import dict_row
+from jwt import PyJWKClient
+from jwt.exceptions import PyJWKClientConnectionError, PyJWTError
 
 from db import get_conn
 from trainer import _normalize_mode
 
 app = FastAPI()
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+@lru_cache(maxsize=1)
+def _get_jwks_client(jwks_url: str) -> PyJWKClient:
+    return PyJWKClient(jwks_url, cache_keys=True, timeout=5)
 
 
 def get_user_id(
-    x_user_id: Annotated[str, Header(alias="X-User-Id")] = "local_user",
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(bearer_scheme)
+    ],
 ) -> str:
-    return x_user_id
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=401,
+            detail="Bearer token required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    auth_base_url = os.environ.get("NEON_AUTH_BASE_URL")
+    if not auth_base_url:
+        raise HTTPException(status_code=503, detail="Authentication is not configured")
+
+    parsed_auth_url = urlsplit(auth_base_url)
+    if parsed_auth_url.scheme != "https" or not parsed_auth_url.netloc:
+        raise HTTPException(status_code=503, detail="Authentication is misconfigured")
+
+    issuer = f"{parsed_auth_url.scheme}://{parsed_auth_url.netloc}"
+    jwks_url = os.environ.get("NEON_AUTH_JWKS_URL") or (
+        f"{auth_base_url.rstrip('/')}/.well-known/jwks.json"
+    )
+    parsed_jwks_url = urlsplit(jwks_url)
+    if parsed_jwks_url.scheme != "https" or not parsed_jwks_url.netloc:
+        raise HTTPException(status_code=503, detail="Authentication is misconfigured")
+
+    try:
+        signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(
+            credentials.credentials
+        )
+        claims = jwt.decode(
+            credentials.credentials,
+            signing_key.key,
+            algorithms=["EdDSA"],
+            issuer=issuer,
+            audience=issuer,
+            options={"require": ["sub", "exp", "iat", "iss", "aud"]},
+        )
+    except PyJWKClientConnectionError as error:
+        raise HTTPException(
+            status_code=503, detail="Authentication service is unavailable"
+        ) from error
+    except (PyJWTError, ValueError, TypeError) as error:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from error
+
+    subject = claims.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return subject
 
 
 class PlaceCreate(BaseModel):
@@ -208,6 +276,18 @@ def train(
     all_users: bool = False,
 ) -> dict:
     from trainer import train_models
+
+    if all_users:
+        admin_user_ids = {
+            configured_id.strip()
+            for configured_id in os.environ.get("TRAINING_ADMIN_USER_IDS", "").split(",")
+            if configured_id.strip()
+        }
+        if user_id not in admin_user_ids:
+            raise HTTPException(
+                status_code=403,
+                detail="Only configured training administrators can train all users",
+            )
 
     with get_conn() as conn:
         summary = train_models(
