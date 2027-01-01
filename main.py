@@ -153,6 +153,27 @@ def create_place(
             return cursor.fetchone()
 
 
+@app.get("/v1/places")
+def list_places(
+    user_id: Annotated[str, Depends(get_user_id)],
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> list[dict]:
+    with get_conn() as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT place_id, label, lat, lng, radius_m, category
+                FROM places
+                WHERE user_id = %s
+                ORDER BY label, place_id
+                LIMIT %s OFFSET %s
+                """,
+                (user_id, limit, offset),
+            )
+            return cursor.fetchall()
+
+
 @app.post("/v1/trips")
 def upsert_trip(
     trip: TripCreate,
@@ -229,6 +250,30 @@ def upsert_trip(
             if result is None:
                 raise HTTPException(status_code=409, detail="trip_id belongs to another user")
             return result
+
+
+@app.get("/v1/trips")
+def list_trips(
+    user_id: Annotated[str, Depends(get_user_id)],
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> list[dict]:
+    with get_conn() as conn:
+        with conn.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT trip_id, origin_place_id, dest_place_id, trip_kind,
+                       start_ts, end_ts, duration_sec, api_eta_sec, is_detour,
+                       source, start_lat, start_lon, end_lat, end_lon,
+                       origin_label, dest_label, mode
+                FROM trips
+                WHERE user_id = %s
+                ORDER BY start_ts DESC, trip_id
+                LIMIT %s OFFSET %s
+                """,
+                (user_id, limit, offset),
+            )
+            return cursor.fetchall()
 
 
 @app.get("/v1/places/visited")
